@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <sys/uio.h>
+#include <unistd.h>
 
 #include "pl/Gloss.h"
 #include "pl/Logger.hpp"
@@ -18,6 +20,7 @@
 
 #include "../third_party/HeadHide/include/headhide/BoneHide.hpp"
 #include "../third_party/HeadHide/include/headhide/Identity.hpp"
+#include "DexUi.hpp"
 #include "Logic.hpp"
 #include "ModMenuLink.hpp"
 #include "Settings.hpp"
@@ -39,8 +42,9 @@ bool (*gActorFlag)(void*, int);
 std::mutex gLock;            // menu thread vs render thread
 fpm::Settings gCfg;
 std::string gCfgPath;
-enum Mode { kBody, kOff, kVanillaHands };
-std::atomic<int> gMode{kBody};
+std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
+std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
+std::string gHeld;               // guarded by gLock
 
 void (*oSetupCamera)(void*, void*, float);
 bool (*oDitherMobs)(void*);
@@ -54,42 +58,47 @@ void* localPlayer(void* client) {
     return reinterpret_cast<void* (*)(void*)>(vt[0xF8 / 8])(client);
 }
 
+bool flag(void* actor, int id) { return gActorFlag(static_cast<char*>(actor) + 8, id); }
+
 bool active(void* client) {
     void* actor = localPlayer(client);
-    if (!actor || headhide::actorIsUi(actor)) return false;
-    if (gMode.load() == kOff) return false;
+    if (!actor || headhide::actorIsUi(actor) || gOff.load()) return false;
     fpm::State s{};
     s.firstPerson = gPerspective.load() == 0;
-    s.gliding = gActorFlag(static_cast<char*>(actor) + 8, 32);
-    // TODO: sleeping / riptide / swim transition / spyglass (flags not verified)
+    s.gliding = flag(actor, 32);
+    // not handled yet: sleeping, riptide, swim transition, spyglass
     return fpm::isActive(s);
 }
 
-// Once per frame: pick the mode from the held item.
-// Held-item lists are OFF: reading the held item crashed the game (no log) on 26.62.
-constexpr bool kEnableItemLists = false;
+// Fails instead of crashing when a pointer is wrong.
+bool safeRead(const void* src, void* dst, std::size_t n) {
+    iovec local{dst, n}, remote{const_cast<void*>(src), n};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
 
+// Once per frame: decide what to draw from the held item and settings.
 void updateMode(void* client) {
-    if (!kEnableItemLists) { gMode = kBody; return; }
-    int mode = kBody;
+    void* actor = localPlayer(client);
     std::string name;
-    if (void* actor = localPlayer(client)) {
+    if (actor && !headhide::actorIsUi(actor)) {
         auto vt = *reinterpret_cast<void***>(actor);
+        // LocalPlayer vtable +0x270 = getCarriedItem (checked against the 26.62 binary)
         void* stack = reinterpret_cast<void* (*)(void*)>(vt[0x270 / 8])(actor);
-        if (stack) {
-            auto* ref = static_cast<const char* const*>(gItemName(stack));
-            if (ref && *ref) name.assign(*ref, strnlen(*ref, 96));
-        }
+        // gItemName returns a HashedString*: hash first, text after it
+        if (stack) name = fpm::hashedStringName(gItemName(stack), safeRead);
     }
+    if (name == "air" || name == "minecraft:air") name.clear();
+
     std::lock_guard lock(gLock);
-    if (!gCfg.enabled || fpm::listHas(gCfg.disableItems, name)) mode = kOff;
-    else if (fpm::listHas(gCfg.handItems, name)) mode = kVanillaHands;
-    gMode = mode;
-    static std::string last;
-    if (name != last) { // lets the player copy item names into the lists
-        last = name;
-        pl::log::Logger::getOrCreate("FPM").info("held item: '{}'", name);
-    }
+    gHeld = name;
+    const bool listed = fpm::listHas(gCfg.autoVanillaHands, name);
+    int mode = gCfg.handsMode;
+    if (gCfg.dynamicMode && gPitch.load() > 30.0f) mode = fpm::kHandsOff;
+    const bool vanilla = listed || mode == fpm::kHandsAll || mode == fpm::kHandsDouble ||
+                         (mode == fpm::kHandsItems && !name.empty());
+    gOff = !gCfg.enabled || fpm::listHas(gCfg.disableItems, name);
+    gVanillaHands = vanilla;
+    gHideArms = vanilla && (listed || mode != fpm::kHandsDouble);
 }
 
 // Column-major view matrix: move the camera by a yaw-relative world offset.
@@ -108,12 +117,25 @@ void hSetupCamera(void* self, void* camera, float dt) {
     if (!self || !camera) return;
     auto* base = static_cast<char*>(self);
     void* client = *reinterpret_cast<void**>(base + 0x10F8);
-    if (!client || !active(client)) return;
-    float x, y, z;
-    { std::lock_guard lock(gLock); x = gCfg.x; y = gCfg.y - 1.62f; z = gCfg.z; }
-    if (x == 0.0f && y == 0.0f && z == 0.0f) return;
-    if (float* view = gMatrixTop(camera)) moveCamera(view, x, y, z);
-    moveCamera(reinterpret_cast<float*>(base + 0xEB0), x, y, z);
+    if (!client) return;
+    float* view = gMatrixTop(camera);
+    if (!view) return;
+    const float sinDown = view[6] < -1.0f ? -1.0f : view[6] > 1.0f ? 1.0f : view[6];
+    gPitch = std::asin(sinDown) * 57.29578f;
+    if (!active(client)) return;
+    void* actor = localPlayer(client);
+    const bool sneaking = flag(actor, 1), riding = flag(actor, 2);
+    float right, up, forward;
+    {
+        std::lock_guard lock(gLock);
+        right = gCfg.camOffX / 100.0f;
+        up = gCfg.camOffY / 100.0f;
+        forward = riding ? fpm::kVehicle + gCfg.sitXOffset / 100.0f
+                : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
+                           : fpm::kStand + gCfg.xOffset / 100.0f;
+    }
+    moveCamera(view, right, up, forward);
+    moveCamera(reinterpret_cast<float*>(base + 0xEB0), right, up, forward);
     gCameraDeps(camera);
 }
 
@@ -141,7 +163,7 @@ void hCrosshair(void* a, void* b, void* c, void* d, int e) {
     --tCrosshairDepth;
 }
 bool hHandObjects(void* screen, void* levelRenderer) {
-    if (screen && gMode.load() == kBody && active(*reinterpret_cast<void**>(static_cast<char*>(screen) + 0x1A0)))
+    if (screen && !gVanillaHands.load() && active(*reinterpret_cast<void**>(static_cast<char*>(screen) + 0x1A0)))
         return false; // FPM default: vanilla hands OFF
     return oHandObjects(screen, levelRenderer);
 }
@@ -151,10 +173,20 @@ void* hBones(void* self, int hierarchy, int missingOk) {
     if (vec && self && active(client) && headhide::animHoldsActor(self, localPlayer(client)))
     {
         headhide::hideHeadBones(vec);
-        if (gMode.load() == kVanillaHands)
-            for (const char* bone : {"leftArm", "rightArm", "leftSleeve", "rightSleeve", "leftItem", "rightItem",
-                                     "leftarm", "rightarm", "leftsleeve", "rightsleeve", "leftitem", "rightitem"})
-                headhide::hideNamedBone(vec, bone);
+        auto hide = [&](std::initializer_list<const char*> bones) {
+            for (const char* bone : bones) headhide::hideNamedBone(vec, bone);
+        };
+        bool jacket, sleeves, pants;
+        {
+            std::lock_guard lock(gLock);
+            jacket = gCfg.hideJacket; sleeves = gCfg.hideSleeves; pants = gCfg.hidePants;
+        }
+        if (gHideArms.load())
+            hide({"leftArm", "rightArm", "leftSleeve", "rightSleeve", "leftItem", "rightItem",
+                  "leftarm", "rightarm", "leftsleeve", "rightsleeve", "leftitem", "rightitem"});
+        if (jacket) hide({"jacket"});
+        if (sleeves) hide({"leftSleeve", "rightSleeve", "leftsleeve", "rightsleeve"});
+        if (pants) hide({"leftPants", "rightPants", "leftpants", "rightpants"});
     }
     return vec;
 }
@@ -196,70 +228,83 @@ fpm::menu::Link gMenu;
 constexpr const char* kMenuId = "fpmbedrock.main";
 
 std::string jq(std::string_view s) { return "\"" + std::string(s) + "\""; }
-std::string numText(float f) { return fpm::Settings::fmtNum(f); }
-std::string boolText(bool b) { return b ? "true" : "false"; }
-
-// Current values as the menu shows them. Taken under gLock.
 fpm::Settings snapshot() { std::lock_guard lock(gLock); return gCfg; }
 
-std::string itemOptions() {
-    std::string out = "[{\"value\":\"none\",\"label\":\"None\"}";
-    for (const char* item : fpm::kItemChoices)
-        out += std::string(",{\"value\":\"") + item + "\",\"label\":\"" + item + "\"}";
-    return out + "]";
-}
-
-std::string node(std::string_view key, std::string_view title, std::string_view description,
-                 std::string_view category, std::string_view type, std::string current,
-                 std::string def, std::string_view extra = {}) {
+std::string node(std::string_view key, std::string_view title, std::string_view category,
+                 std::string_view type, const std::string& current, const std::string& def,
+                 const std::string& extra = {}) {
     return "{\"id\":" + jq(key) + ",\"key\":" + jq(key) + ",\"title\":" + jq(title) +
-           ",\"description\":" + jq(description) + ",\"category\":" + jq(category) +
-           ",\"type\":" + jq(type) + ",\"default_value\":" + jq(def) +
-           ",\"current_value\":" + jq(current) + std::string(extra) + "}";
+           ",\"category\":" + jq(category) + ",\"type\":" + jq(type) +
+           ",\"default_value\":" + jq(def) + ",\"current_value\":" + jq(current) + extra + "}";
 }
 
-std::string sliderExtra(float lo, float hi) {
-    return ",\"min_value\":" + jq(numText(lo)) + ",\"max_value\":" + jq(numText(hi)) + ",\"step\":\"0.01\"";
+struct Row { const char *key, *title, *category; int lo, hi; };
+constexpr Row kRows[] = {
+    {"enabled", "Enabled", "general", 0, 0},
+    {"enabledByDefault", "Enabled on game start", "general", 0, 0},
+    {"noDither", "Disable mob dithering", "general", 0, 0},
+    {"openUi", "Open item & settings screen", "general", 0, 0},
+    {"xOffset", "Body offset: standing (cm)", "offset", -40, 40},
+    {"sneakXOffset", "Body offset: sneaking (cm)", "offset", -40, 40},
+    {"sitXOffset", "Body offset: sitting (cm)", "offset", -40, 40},
+    {"camOffX", "Camera right (cm, 0 = default)", "offset", -100, 100},
+    {"camOffY", "Camera up (cm, 0 = default)", "offset", -100, 100},
+    {"handsMode", "Vanilla Hands (0 off, 1 all, 2 double, 3 items)", "hands", 0, 3},
+    {"dynamicMode", "Dynamic hands", "hands", 0, 0},
+    {"hideJacket", "Hide jacket", "layers", 0, 0},
+    {"hideSleeves", "Hide sleeves", "layers", 0, 0},
+    {"hidePants", "Hide pants", "layers", 0, 0},
+};
+
+std::string valueOf(fpm::Settings c, std::string_view key) {
+    const std::string all = "\n" + c.dump(), tag = "\n" + std::string(key) + "=";
+    const auto at = all.find(tag);
+    if (at == std::string::npos) return "false";
+    const auto from = at + tag.size();
+    return all.substr(from, all.find('\n', from) - from);
 }
 
-// Mod Menu schema: categories, sliders, toggles and item dropdowns.
 std::string buildSchema(const fpm::Settings& c) {
-    const fpm::Settings d;
-    const std::string items = ",\"style\":\"dropdown\",\"options\":" + itemOptions();
     std::string nodes;
-    auto add = [&](const std::string& n) { nodes += (nodes.empty() ? "" : ",") + n; };
-    add(node("camX", "Camera X (right)", "Moves the camera left or right. 0 = default.", "camera", "slider_float",
-             numText(c.x), numText(d.x), sliderExtra(-1.0f, 1.0f)));
-    add(node("camY", "Camera Y (height)", "Eye height. 1.62 = default, so the view does not move.", "camera",
-             "slider_float", numText(c.y), numText(d.y), sliderExtra(1.0f, 2.2f)));
-    add(node("camZ", "Camera Z (forward)", "Moves the camera forward or back. 0.25 = default.", "camera",
-             "slider_float", numText(c.z), numText(d.z), sliderExtra(-0.5f, 1.0f)));
-    add(node("handItems", "Vanilla Hands item",
-             "Holding this item shows vanilla hands and arms in first person. The FPM body stays on.", "items",
-             "choice", c.handItems.empty() ? "none" : c.handItems, "none", items));
-    add(node("disableItems", "Disable Mods item",
-             "Holding this item turns the whole FPM view off, as if the mod were disabled.", "items", "choice",
-             c.disableItems.empty() ? "none" : c.disableItems, "none", items));
-    add(node("noDither", "Disable mob dithering", "Stops mobs from fading out close to the camera.", "misc",
-             "toggle", boolText(c.noDither), boolText(d.noDither)));
-    add(node("enabled", "Enabled", "Turns the First Person Model view on or off.", "misc", "toggle",
-             boolText(c.enabled), boolText(d.enabled)));
-    return "{\"version\":2,\"default_category\":\"camera\",\"categories\":["
-           "{\"id\":\"camera\",\"title\":\"Camera\"},{\"id\":\"items\",\"title\":\"Items\"},"
-           "{\"id\":\"misc\",\"title\":\"Misc\"}],\"nodes\":[" + nodes + "]}";
+    for (const Row& r : kRows) {
+        const bool slider = r.lo != r.hi;
+        const std::string extra = slider ? ",\"min_value\":" + jq(std::to_string(r.lo)) +
+                                               ",\"max_value\":" + jq(std::to_string(r.hi)) + ",\"step\":\"1\""
+                                         : std::string();
+        nodes += (nodes.empty() ? "" : ",") +
+                 node(r.key, r.title, r.category, slider ? "slider_float" : "toggle", valueOf(c, r.key),
+                      valueOf(fpm::Settings{}, r.key), extra);
+    }
+    return "{\"version\":2,\"default_category\":\"general\",\"categories\":["
+           "{\"id\":\"general\",\"title\":\"General\"},{\"id\":\"offset\",\"title\":\"Offsets\"},"
+           "{\"id\":\"hands\",\"title\":\"Hands\"},{\"id\":\"layers\",\"title\":\"Layers\"}],"
+           "\"nodes\":[" + nodes + "]}";
+}
+
+// Every change, from the menu or the dex screen, goes through here.
+void applySetting(std::string_view key, std::string_view value) {
+    {
+        std::lock_guard lock(gLock);
+        if (!gCfg.set(key, value)) return;
+        if (!gCfg.save(gCfgPath)) pl::log::Logger::getOrCreate("FPM").error("cannot save {}", gCfgPath);
+    }
+    gMenu.setSchema(kMenuId, buildSchema(snapshot()));
+}
+
+void openScreen() {
+    const fpm::ui::Callbacks cb{
+        [] { return snapshot().dump(); },
+        [] { std::lock_guard lock(gLock); return gHeld; },
+        [](const std::string& k, const std::string& v) { applySetting(k, v); },
+    };
+    if (!fpm::ui::open(cb)) pl::log::Logger::getOrCreate("FPM").error("cannot open the settings screen");
 }
 
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
-    bool changed = false;
-    {
-        std::lock_guard lock(gLock);
-        changed = gCfg.set(key, value);
-        if (changed && !gCfg.save(gCfgPath))
-            pl::log::Logger::getOrCreate("FPM").error("cannot save {}", gCfgPath);
-    }
-    if (changed) gMenu.setSchema(kMenuId, buildSchema(snapshot()));
+    if (key == "openUi") openScreen();
+    else applySetting(key, value);
 }
-void onToggle(std::string_view id, bool on) { onConfig(id, "enabled", on ? "true" : "false"); }
+void onToggle(std::string_view, bool on) { applySetting("enabled", on ? "true" : "false"); }
 
 class FpmMod {
 public:
@@ -309,21 +354,18 @@ public:
         fpm::menu::ModuleInfo info;
         info.moduleId = kMenuId;
         info.displayName = "First Person Model";
-        info.description = "Camera position, Vanilla Hands and Disable Mods items. Held-item options need item detection.";
+        info.description = "Settings as in Java FPM. Item lists are on the settings screen.";
         info.modId = mSelf.getId();
         info.defaultEnabled = c.enabled;
         info.hideInHudEditor = true;
         info.onToggle = onToggle;
         info.onConfigChanged = onConfig;
         using T = fpm::menu::ConfigType;
-        info.configs = {
-            {"camX", "Camera X (right)", T::SliderFloat, numText(c.x), "-1.00", "1.00", ""},
-            {"camY", "Camera Y (height)", T::SliderFloat, numText(c.y), "1.00", "2.20", ""},
-            {"camZ", "Camera Z (forward)", T::SliderFloat, numText(c.z), "-0.50", "1.00", ""},
-            {"handItems", "Vanilla Hands item", T::Radio, c.handItems.empty() ? "none" : c.handItems, "", "", ""},
-            {"disableItems", "Disable Mods item", T::Radio, c.disableItems.empty() ? "none" : c.disableItems, "", "", ""},
-            {"noDither", "Disable mob dithering", T::Toggle, boolText(c.noDither), "", "", ""},
-        };
+        for (const Row& r : kRows) {
+            const bool slider = r.lo != r.hi;
+            info.configs.push_back({r.key, r.title, slider ? T::SliderFloat : T::Toggle, valueOf(c, r.key),
+                                    slider ? std::to_string(r.lo) : "", slider ? std::to_string(r.hi) : "", ""});
+        }
         if (!gMenu.registerModule(info, buildSchema(c))) {
             gMenu.disconnect();
             pl::log::Logger::getOrCreate("FPM").warn("mod menu registration failed; settings still come from fpm.cfg");

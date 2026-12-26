@@ -8,16 +8,16 @@ Client-only native mod. Target: MC Bedrock 26.62 arm64, LeviLauncher.
 Install: mods/FPMBedrock/{manifest.json, libFPMBedrock.so}
 Disable BetterViewBobbing while testing (same functions are hooked).
 
-## Mod Menu
-- Camera X/Y/Z: right, eye height (1.62 = vanilla), forward (0.25 = FPM).
-- Items: comma separated, e.g. `torch, ns:glock`. Read names from the log line `held item:`.
-- Saved to <mod config dir>/fpm.cfg.
+## Settings (v0.5, not yet tested on a device)
+Mod Menu: same options as Java FPM. "Open item & settings screen" opens the dex screen with item lists.
+Camera offsets: 0 = vanilla view. Body offset moves the camera forward instead of the body.
+Not ported: stuck arrows, skip-while-swimming. TODO: sleeping, riptide, spyglass.
+Build runs java/build_dex.sh first (needs ANDROID_HOME).
 
 ## Device test
-1. Change Y, close and reopen the menu, restart the game: value and view must stay the same.
-2. Hold a listed item: mod off / vanilla hands.
-3. Dithering: body stays solid with the video option left on.
-4. Sleeping, gliding, third person, inventory paper doll.
+1. Enter a world holding nothing, then items (this used to crash).
+2. Open the screen from Mod Menu; add the held item to a list.
+3. Change a value, reopen both menus, restart: values must match.
 
 ## Credits
 First Person Model (tr7zw, MIT), HeadHide (MIT), signatures from BetterViewBobbing (TheRealBatu).

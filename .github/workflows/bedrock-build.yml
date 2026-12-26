@@ -20,6 +20,8 @@ jobs:
           ndk-version: r28c
           local-cache: false
       - run: sudo apt-get update && sudo apt-get install -y ninja-build zip
+      - name: Compile classes.dex
+        run: bash java/build_dex.sh
       - name: Build libFPMBedrock.so
         shell: bash
         run: |
@@ -47,9 +49,9 @@ jobs:
           mkdir -p pkg/FPMBedrock
           cp build/libFPMBedrock.so manifest.json pkg/FPMBedrock/
           mkdir -p out
-          (cd pkg && zip -r ../out/FPMBedrock-0.2.0-arm64-v8a.levipack FPMBedrock)
-          unzip -l out/FPMBedrock-0.2.0-arm64-v8a.levipack
+          (cd pkg && zip -r ../out/FPMBedrock-0.5.0-arm64-v8a.levipack FPMBedrock)
+          unzip -l out/FPMBedrock-0.5.0-arm64-v8a.levipack
       - uses: actions/upload-artifact@v4
         with:
           name: FPMBedrock
-          path: bedrock/FPMBedrock/out/FPMBedrock-0.2.0-arm64-v8a.levipack
+          path: bedrock/FPMBedrock/out/FPMBedrock-0.5.0-arm64-v8a.levipack
