@@ -45,6 +45,7 @@ std::string gCfgPath;
 std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
 std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
 std::string gHeld;               // guarded by gLock
+std::atomic<int> gBoneDumps{3};
 
 void (*oSetupCamera)(void*, void*, float);
 bool (*oDitherMobs)(void*);
@@ -167,11 +168,31 @@ bool hHandObjects(void* screen, void* levelRenderer) {
         return false; // FPM default: vanilla hands OFF
     return oHandObjects(screen, levelRenderer);
 }
+// Read-only: logs name, matrix translation row and the +0x70 fields of each bone.
+void dumpBones(void* vec) {
+    static std::atomic<unsigned> calls{0};
+    if (calls.fetch_add(1) % 300 != 0 || gBoneDumps.load() <= 0) return;
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!v->begin || v->end <= v->begin) return;
+    const std::size_t bytes = v->end - v->begin;
+    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
+    --gBoneDumps;
+    auto& log = pl::log::Logger::getOrCreate("FPM");
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
+        const std::string name = fpm::hashedStringName(b, safeRead);
+        float m[4], w[10];
+        std::memcpy(m, b + headhide::kBoneMatrix + 0x30, sizeof m);
+        std::memcpy(w, b + headhide::kBoneWorld, sizeof w);
+        log.info("bone {} m=({},{},{},{}) w=({},{},{} | {},{},{} | {},{},{},{})", name, m[0], m[1], m[2], m[3],
+                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
+    }
+}
 void* hBones(void* self, int hierarchy, int missingOk) {
     void* vec = oBones(self, hierarchy, missingOk);
     void* client = gClient.load();
     if (vec && self && active(client) && headhide::animHoldsActor(self, localPlayer(client)))
     {
+        dumpBones(vec); // before anything is hidden
         headhide::hideHeadBones(vec);
         auto hide = [&](std::initializer_list<const char*> bones) {
             for (const char* bone : bones) headhide::hideNamedBone(vec, bone);
@@ -268,6 +289,10 @@ std::string buildSchema(const fpm::Settings& c) {
     std::string nodes;
     for (const Row& r : kRows) {
         const bool slider = r.lo != r.hi;
+        if (std::string_view(r.key) == "openUi") {
+            nodes += (nodes.empty() ? "" : ",") + node(r.key, r.title, r.category, "button", "", "");
+            continue;
+        }
         const std::string extra = slider ? ",\"min_value\":" + jq(std::to_string(r.lo)) +
                                                ",\"max_value\":" + jq(std::to_string(r.hi)) + ",\"step\":\"1\""
                                          : std::string();
@@ -288,6 +313,8 @@ void applySetting(std::string_view key, std::string_view value) {
         if (!gCfg.set(key, value)) return;
         if (!gCfg.save(gCfgPath)) pl::log::Logger::getOrCreate("FPM").error("cannot save {}", gCfgPath);
     }
+    pl::log::Logger::getOrCreate("FPM").info("set {}={}", std::string(key), std::string(value));
+    gBoneDumps = 3; // dump again after every change
     gMenu.setSchema(kMenuId, buildSchema(snapshot()));
 }
 
@@ -363,7 +390,8 @@ public:
         using T = fpm::menu::ConfigType;
         for (const Row& r : kRows) {
             const bool slider = r.lo != r.hi;
-            info.configs.push_back({r.key, r.title, slider ? T::SliderFloat : T::Toggle, valueOf(c, r.key),
+            const T type = std::string_view(r.key) == "openUi" ? T::Button : slider ? T::SliderFloat : T::Toggle;
+            info.configs.push_back({r.key, r.title, type, valueOf(c, r.key),
                                     slider ? std::to_string(r.lo) : "", slider ? std::to_string(r.hi) : "", ""});
         }
         if (!gMenu.registerModule(info, buildSchema(c))) {
