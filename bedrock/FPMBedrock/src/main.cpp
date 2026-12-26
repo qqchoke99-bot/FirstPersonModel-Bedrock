@@ -46,6 +46,8 @@ std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
 std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
 std::string gHeld;               // guarded by gLock
 std::atomic<int> gBoneDumps{3};
+std::atomic<int> gCamDumps{5};
+std::atomic<unsigned> gCamCalls{0};
 
 void (*oSetupCamera)(void*, void*, float);
 bool (*oDitherMobs)(void*);
@@ -117,7 +119,15 @@ void hSetupCamera(void* self, void* camera, float dt) {
     oSetupCamera(self, camera, dt); // vanilla rebuilds the matrices every call
     if (!self || !camera) return;
     auto* base = static_cast<char*>(self);
-    void* client = *reinterpret_cast<void**>(base + 0x10F8);
+    const unsigned call = gCamCalls.fetch_add(1);
+    const bool report = call % 120 == 0 && gCamDumps.load() > 0;
+    if (report) --gCamDumps;
+    auto& log = pl::log::Logger::getOrCreate("FPM");
+    // gClient comes from renderPlayerModel, which is known to work on device
+    void* field = *reinterpret_cast<void**>(base + 0x10F8);
+    void* client = gClient.load();
+    if (report) log.info("cam call={} clientField={} gClient={} active={}", call, field, client,
+                         client != nullptr && active(client));
     if (!client) return;
     float* view = gMatrixTop(camera);
     if (!view) return;
@@ -135,8 +145,12 @@ void hSetupCamera(void* self, void* camera, float dt) {
                 : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
                            : fpm::kStand + gCfg.xOffset / 100.0f;
     }
+    float* cached = reinterpret_cast<float*>(base + 0xEB0);
+    if (report) log.info("cam offset r={} u={} f={} view=({},{},{}) cached=({},{},{})", right, up, forward,
+                         view[12], view[13], view[14], cached[12], cached[13], cached[14]);
     moveCamera(view, right, up, forward);
-    moveCamera(reinterpret_cast<float*>(base + 0xEB0), right, up, forward);
+    moveCamera(cached, right, up, forward);
+    if (report) log.info("cam after view=({},{},{})", view[12], view[13], view[14]);
     gCameraDeps(camera);
 }
 
@@ -187,20 +201,26 @@ void dumpBones(void* vec) {
                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
     }
 }
-// Body arms keep Bedrock's first-person pose (seen: -80, 45 deg with an empty hand).
-// Writes an absolute value, so it cannot accumulate between calls.
+// Fixed arm pose, values from the device log (standard geometry):
+// position (-5,-2,0) right / (5,-2,0) left, rotation 0, scale 1. Absolute writes only.
 void resetArmRotation(void* vec) {
     auto* v = static_cast<headhide::BoneVector*>(vec);
     if (!v->begin || v->end <= v->begin) return;
     const std::size_t bytes = v->end - v->begin;
     if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
-    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride)
-        for (const char* name : {"rightarm", "leftarm", "rightArm", "leftArm",
-                                 "rightsleeve", "leftsleeve", "rightSleeve", "leftSleeve"})
-            if (headhide::boneNameIs(b, name)) {
-                std::memset(b + headhide::kBoneWorld + 0x0C, 0, 3 * sizeof(float)); // rotation
-                break;
-            }
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
+        const bool right = headhide::boneNameIs(b, "rightarm") || headhide::boneNameIs(b, "rightArm");
+        if (!right && !headhide::boneNameIs(b, "leftarm") && !headhide::boneNameIs(b, "leftArm")) continue;
+        float t[9]; // position, rotation, scale
+        std::memcpy(t, b + headhide::kBoneWorld, sizeof t);
+        const bool collapsed = t[6] == 0.0f && t[7] == 0.0f && t[8] == 0.0f;
+        // some skeletons in the log keep x = 0 here (pivot lives in the parent): leave those at 0
+        if (collapsed || t[0] != 0.0f) t[0] = right ? -5.0f : 5.0f;
+        t[1] = -2.0f; t[2] = 0.0f;
+        t[3] = t[4] = t[5] = 0.0f;
+        t[6] = t[7] = t[8] = 1.0f;
+        std::memcpy(b + headhide::kBoneWorld, t, sizeof t);
+    }
 }
 void* hBones(void* self, int hierarchy, int missingOk) {
     void* vec = oBones(self, hierarchy, missingOk);
@@ -221,7 +241,8 @@ void* hBones(void* self, int hierarchy, int missingOk) {
         if (fixArms && !gHideArms.load()) resetArmRotation(vec);
         if (gHideArms.load())
             hide({"leftArm", "rightArm", "leftSleeve", "rightSleeve", "leftItem", "rightItem",
-                  "leftarm", "rightarm", "leftsleeve", "rightsleeve", "leftitem", "rightitem"});
+                  "leftarm", "rightarm", "leftsleeve", "rightsleeve", "leftitem", "rightitem",
+                  "leftarmarmor", "rightarmarmor", "leftArmArmor", "rightArmArmor"});
         if (jacket) hide({"jacket"});
         if (sleeves) hide({"leftSleeve", "rightSleeve", "leftsleeve", "rightsleeve"});
         if (pants) hide({"leftPants", "rightPants", "leftpants", "rightpants"});
@@ -289,7 +310,7 @@ constexpr Row kRows[] = {
     {"camOffY", "Camera up (cm, 0 = default)", "offset", -100, 100},
     {"handsMode", "Vanilla Hands (0 off, 1 all, 2 double, 3 items)", "hands", 0, 3},
     {"dynamicMode", "Dynamic hands", "hands", 0, 0},
-    {"fixArms", "Reset arm pose (test)", "hands", 0, 0},
+    {"fixArms", "Fixed arm pose", "hands", 0, 0},
     {"hideJacket", "Hide jacket", "layers", 0, 0},
     {"hideSleeves", "Hide sleeves", "layers", 0, 0},
     {"hidePants", "Hide pants", "layers", 0, 0},
@@ -333,6 +354,7 @@ void applySetting(std::string_view key, std::string_view value) {
     }
     pl::log::Logger::getOrCreate("FPM").info("set {}={}", std::string(key), std::string(value));
     gBoneDumps = 3; // dump again after every change
+    gCamDumps = 5;
     gMenu.setSchema(kMenuId, buildSchema(snapshot()));
 }
 
