@@ -179,13 +179,28 @@ void dumpBones(void* vec) {
     --gBoneDumps;
     auto& log = pl::log::Logger::getOrCreate("FPM");
     for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
-        const std::string name = fpm::hashedStringName(b, safeRead);
+        const std::string name = fpm::hashedStringName(b + headhide::kBoneHash, safeRead) /* hash +8, text +0x10 */;
         float m[4], w[10];
         std::memcpy(m, b + headhide::kBoneMatrix + 0x30, sizeof m);
         std::memcpy(w, b + headhide::kBoneWorld, sizeof w);
         log.info("bone {} m=({},{},{},{}) w=({},{},{} | {},{},{} | {},{},{},{})", name, m[0], m[1], m[2], m[3],
                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
     }
+}
+// Body arms keep Bedrock's first-person pose (seen: -80, 45 deg with an empty hand).
+// Writes an absolute value, so it cannot accumulate between calls.
+void resetArmRotation(void* vec) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!v->begin || v->end <= v->begin) return;
+    const std::size_t bytes = v->end - v->begin;
+    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride)
+        for (const char* name : {"rightarm", "leftarm", "rightArm", "leftArm",
+                                 "rightsleeve", "leftsleeve", "rightSleeve", "leftSleeve"})
+            if (headhide::boneNameIs(b, name)) {
+                std::memset(b + headhide::kBoneWorld + 0x0C, 0, 3 * sizeof(float)); // rotation
+                break;
+            }
 }
 void* hBones(void* self, int hierarchy, int missingOk) {
     void* vec = oBones(self, hierarchy, missingOk);
@@ -197,11 +212,13 @@ void* hBones(void* self, int hierarchy, int missingOk) {
         auto hide = [&](std::initializer_list<const char*> bones) {
             for (const char* bone : bones) headhide::hideNamedBone(vec, bone);
         };
-        bool jacket, sleeves, pants;
+        bool jacket, sleeves, pants, fixArms;
         {
             std::lock_guard lock(gLock);
+            fixArms = gCfg.fixArms;
             jacket = gCfg.hideJacket; sleeves = gCfg.hideSleeves; pants = gCfg.hidePants;
         }
+        if (fixArms && !gHideArms.load()) resetArmRotation(vec);
         if (gHideArms.load())
             hide({"leftArm", "rightArm", "leftSleeve", "rightSleeve", "leftItem", "rightItem",
                   "leftarm", "rightarm", "leftsleeve", "rightsleeve", "leftitem", "rightitem"});
@@ -272,6 +289,7 @@ constexpr Row kRows[] = {
     {"camOffY", "Camera up (cm, 0 = default)", "offset", -100, 100},
     {"handsMode", "Vanilla Hands (0 off, 1 all, 2 double, 3 items)", "hands", 0, 3},
     {"dynamicMode", "Dynamic hands", "hands", 0, 0},
+    {"fixArms", "Reset arm pose (test)", "hands", 0, 0},
     {"hideJacket", "Hide jacket", "layers", 0, 0},
     {"hideSleeves", "Hide sleeves", "layers", 0, 0},
     {"hidePants", "Hide pants", "layers", 0, 0},
