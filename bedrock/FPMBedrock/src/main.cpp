@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -141,9 +142,7 @@ void hSetupCamera(void* self, void* camera, float dt) {
         std::lock_guard lock(gLock);
         right = gCfg.camOffX / 100.0f;
         up = gCfg.camOffY / 100.0f;
-        forward = riding ? fpm::kVehicle + gCfg.sitXOffset / 100.0f
-                : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
-                           : fpm::kStand + gCfg.xOffset / 100.0f;
+        forward = 0.0f;
     }
     float* cached = reinterpret_cast<float*>(base + 0xEB0);
     if (report) log.info("cam offset r={} u={} f={} view=({},{},{}) cached=({},{},{})", right, up, forward,
@@ -222,6 +221,32 @@ void resetArmRotation(void* vec) {
         std::memcpy(b + headhide::kBoneWorld, t, sizeof t);
     }
 }
+// Same technique as Byak's FirstPersonBody: push waist and legs back (+Z = behind).
+// Added on top of the animated value (sneaking moves the legs), and remembered
+// per bone so a cached transform is never offset twice.
+void moveBodyBack(void* vec, float units) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!v->begin || v->end <= v->begin) return;
+    const std::size_t bytes = v->end - v->begin;
+    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
+    struct Seen { float original, written; };
+    thread_local std::unordered_map<const char*, Seen> seen;
+    if (seen.size() > 512) seen.clear();
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
+        bool match = false;
+        for (const char* name : {"waist", "leftleg", "rightleg", "leftLeg", "rightLeg"})
+            match = match || headhide::boneNameIs(b, name);
+        if (!match) continue;
+        char* at = b + headhide::kBoneWorld + 2 * sizeof(float);
+        float z;
+        std::memcpy(&z, at, sizeof z);
+        const auto it = seen.find(b);
+        const float original = it != seen.end() && it->second.written == z ? it->second.original : z;
+        const float result = original + units;
+        std::memcpy(at, &result, sizeof result);
+        seen[b] = {original, result};
+    }
+}
 void* hBones(void* self, int hierarchy, int missingOk) {
     void* vec = oBones(self, hierarchy, missingOk);
     void* client = gClient.load();
@@ -237,6 +262,18 @@ void* hBones(void* self, int hierarchy, int missingOk) {
             std::lock_guard lock(gLock);
             fixArms = gCfg.fixArms;
             jacket = gCfg.hideJacket; sleeves = gCfg.hideSleeves; pants = gCfg.hidePants;
+        }
+        {
+            void* actor = localPlayer(client);
+            const bool sneaking = flag(actor, 1), riding = flag(actor, 2);
+            float blocks;
+            {
+                std::lock_guard lock(gLock);
+                blocks = riding ? fpm::kVehicle + gCfg.sitXOffset / 100.0f
+                       : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
+                                  : fpm::kStand + gCfg.xOffset / 100.0f;
+            }
+            moveBodyBack(vec, fpm::toModelUnits(blocks));
         }
         if (fixArms && !gHideArms.load()) resetArmRotation(vec);
         if (gHideArms.load())

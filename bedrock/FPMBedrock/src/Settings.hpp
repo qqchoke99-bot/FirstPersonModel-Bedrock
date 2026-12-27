@@ -13,9 +13,9 @@ enum Hands { kHandsOff, kHandsAll, kHandsDouble, kHandsItems };
 
 struct Settings {
     bool enabled = true, enabledByDefault = true, dynamicMode = true, noDither = true;
-    bool fixArms = true;
+    bool fixArms = false;
     bool hideJacket = false, hideSleeves = false, hidePants = false;
-    int xOffset = 0, sneakXOffset = 0, sitXOffset = 0; // cm, -40..40, as in Java FPM
+    int xOffset = 9, sneakXOffset = -5, sitXOffset = 0; // 34 / 22 cm, as FirstPersonBody // cm, -40..40, as in Java FPM
     int camOffX = 0, camOffY = 0;                      // cm, 0 = vanilla camera
     int handsMode = kHandsOff;
     std::string autoVanillaHands, disableItems = "exposure:camera";
