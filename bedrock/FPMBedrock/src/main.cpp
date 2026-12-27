@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
+#include <ctime>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -43,6 +45,23 @@ bool (*gActorFlag)(void*, int);
 std::mutex gLock;            // menu thread vs render thread
 fpm::Settings gCfg;
 std::string gCfgPath;
+
+// Breadcrumb trail for crashes that leave no tombstone: fpm_log.txt in the mod folder.
+// Each line is written with open/append/close, so it survives a sudden crash.
+std::string gCrumbPath;
+void crumb(const char* what) {
+    if (gCrumbPath.empty()) return;
+    if (std::FILE* f = std::fopen(gCrumbPath.c_str(), "a")) {
+        std::fprintf(f, "%ld %s\n", static_cast<long>(std::time(nullptr)), what);
+        std::fclose(f);
+    }
+}
+void crumbOnce(std::atomic<bool>& done, const char* what) {
+    if (!done.exchange(true)) crumb(what);
+}
+std::atomic<bool> gSeenPerspective{false}, gSeenRender{false}, gSeenCamera{false},
+    gSeenHands{false}, gSeenBones{false}, gSeenArmHide{false}, gSeenBodyPush{false};
+std::atomic<unsigned> gRenderFrames{0};
 std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
 std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
 std::string gHeld;               // guarded by gLock
@@ -121,6 +140,7 @@ void moveCamera(float* v, float right, float up, float forward) {
 }
 
 void hSetupCamera(void* self, void* camera, float dt) {
+    crumbOnce(gSeenCamera, "first call: camera setup");
     oSetupCamera(self, camera, dt); // vanilla rebuilds the matrices every call
     if (!self || !camera) return;
     auto* base = static_cast<char*>(self);
@@ -163,12 +183,15 @@ bool hDitherMobs(void* options) {
 }
 
 int hPerspective(const void* api) {
+    crumbOnce(gSeenPerspective, "first call: perspective");
     int v = oPerspective(api);
     if (api) gClient = *reinterpret_cast<void* const*>(static_cast<const char*>(api) + 8);
     gPerspective = v;
     return v;
 }
 bool hRenderModel(void* client) {
+    crumbOnce(gSeenRender, "first call: render player model");
+    if (++gRenderFrames % 600 == 0) crumb("alive: 600 more render frames");
     gClient = client;
     bool v = oRenderModel(client);
     updateMode(client);
@@ -181,6 +204,7 @@ void hCrosshair(void* a, void* b, void* c, void* d, int e) {
     --tCrosshairDepth;
 }
 bool hHandObjects(void* screen, void* levelRenderer) {
+    crumbOnce(gSeenHands, "first call: first-person objects");
     if (screen && !gVanillaHands.load() && active(*reinterpret_cast<void**>(static_cast<char*>(screen) + 0x1A0)))
         return false; // FPM default: vanilla hands OFF
     return oHandObjects(screen, levelRenderer);
@@ -233,6 +257,7 @@ void resetArmRotation(void* vec) {
 // held items are never touched. Collapsing the whole matrix instead zeroed the item bones
 // and froze the arms, which crashed when holding an item.
 void hideArmBones(void* vec) {
+    crumbOnce(gSeenArmHide, "first use: arm hide");
     auto* v = static_cast<headhide::BoneVector*>(vec);
     if (!v->begin || v->end <= v->begin) return;
     const std::size_t bytes = v->end - v->begin;
@@ -255,6 +280,7 @@ void hideArmBones(void* vec) {
 }
 
 void moveBodyBack(void* vec, float units) {
+    crumbOnce(gSeenBodyPush, "first use: body push");
     auto* v = static_cast<headhide::BoneVector*>(vec);
     if (!v->begin || v->end <= v->begin) return;
     const std::size_t bytes = v->end - v->begin;
@@ -278,6 +304,7 @@ void moveBodyBack(void* vec, float units) {
     }
 }
 void* hBones(void* self, int hierarchy, int missingOk) {
+    crumbOnce(gSeenBones, "first call: bone orientations");
     void* vec = oBones(self, hierarchy, missingOk);
     void* client = gClient.load();
     if (vec && self && active(client) && headhide::animHoldsActor(self, localPlayer(client)))
@@ -421,6 +448,7 @@ void applySetting(std::string_view key, std::string_view value) {
 }
 
 void openScreen() {
+    crumb("settings screen: open requested");
     const fpm::ui::Callbacks cb{
         [] { return snapshot().dump(); },
         [] { std::lock_guard lock(gLock); return gHeld; },
@@ -430,6 +458,7 @@ void openScreen() {
 }
 
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
+    crumb((std::string("setting: ") + std::string(key) + "=" + std::string(value)).c_str());
     if (key == "openUi") openScreen();
     else applySetting(key, value);
 }
@@ -439,11 +468,18 @@ class FpmMod {
 public:
     bool load() {
         GlossInit(true);
-        const std::filesystem::path dir = mSelf.getConfigDir();
+        const std::filesystem::path modDir = mSelf.getModDir();
         std::error_code ec;
+        std::filesystem::create_directories(modDir, ec);
+        gCrumbPath = (modDir / "fpm_log.txt").string();
+        if (std::FILE* f = std::fopen(gCrumbPath.c_str(), "w")) std::fclose(f); // new session
+        crumb("load: start");
+        const std::filesystem::path dir = mSelf.getConfigDir();
         std::filesystem::create_directories(dir, ec);
         gCfgPath = (dir / "fpm.cfg").string();
         gCfg.load(gCfgPath);
+        crumb("load: settings read");
+        crumb("load: resolving signatures");
         if (!resolve(gActorFlag, kActorFlagSig)) return fail("actorFlag");
         if (!resolve(gMatrixTop, "0A ?? 42 A9 E8 03 00 AA 0B 04 40 F9 29 01 0A 8B")) return fail("matrixTop");
         if (!resolve(gCameraDeps, "FF 43 05 D1 FD 7B 11 A9 FC 93 00 F9 F6 57 13 A9 F4 4F 14 A9 FD 43 04 91 55 D0 3B D5 F3 03 00 AA A8 16 40 F9 A8 83 1F F8 ?? ?? ?? ?? E8 03 01 91 ?? ?? ?? ?? E0 07 42 AD 76 F2 04 91 E3 33 40 FD")) return fail("cameraDeps");
@@ -456,11 +492,15 @@ public:
         return true;
     }
     bool enable() {
-        for (auto& h : gHooks)
+        crumb("enable: start");
+        for (auto& h : gHooks) {
+            crumb(h.name);
             if (pl::memory::hook(h.target, h.detour, h.original) != 0) {
                 disable();
                 return fail(h.name);
             }
+        }
+        crumb("enable: all hooks installed");
         return true;
     }
     bool disable() {
@@ -471,7 +511,7 @@ public:
             }
         return true;
     }
-    bool unload() { gMenu.disconnect(); return disable(); }
+    bool unload() { crumb("unload"); gMenu.disconnect(); return disable(); }
     pl::mod::NativeMod& mSelf = *pl::mod::NativeMod::current();
 
     void registerMenu() {
