@@ -228,6 +228,32 @@ void resetArmRotation(void* vec) {
 // Same technique as Byak's FirstPersonBody: push waist and legs back (+Z = behind).
 // Added on top of the animated value (sneaking moves the legs), and remembered
 // per bone so a cached transform is never offset twice.
+// Arms, sleeves and armor are not drawn: their geometry scale is zeroed every frame
+// (absolute writes, so it never stacks or flickers). Positions and animation are kept, and
+// held items are never touched. Collapsing the whole matrix instead zeroed the item bones
+// and froze the arms, which crashed when holding an item.
+void hideArmBones(void* vec) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!v->begin || v->end <= v->begin) return;
+    const std::size_t bytes = v->end - v->begin;
+    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
+    const float zero = 0.0f;
+    const float zeros3[3] = {0.0f, 0.0f, 0.0f};
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
+        bool match = false;
+        for (const char* name : {"leftArm", "rightArm", "leftarm", "rightarm", "leftSleeve", "rightSleeve",
+                                 "leftsleeve", "rightsleeve", "leftArmArmor", "rightArmArmor",
+                                 "leftarmarmor", "rightarmarmor"})
+            match = match || headhide::boneNameIs(b, name);
+        if (!match) continue;
+        // 3x3 part of the row-major matrix (translation row kept), then world scale
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                std::memcpy(b + headhide::kBoneMatrix + r * 0x10 + c * sizeof(float), &zero, sizeof zero);
+        std::memcpy(b + headhide::kBoneWorld + 6 * sizeof(float), zeros3, sizeof zeros3);
+    }
+}
+
 void moveBodyBack(void* vec, float units) {
     auto* v = static_cast<headhide::BoneVector*>(vec);
     if (!v->begin || v->end <= v->begin) return;
@@ -280,10 +306,7 @@ void* hBones(void* self, int hierarchy, int missingOk) {
             moveBodyBack(vec, fpm::toModelUnits(blocks));
         }
         if (fixArms && !gHideArms.load()) resetArmRotation(vec);
-        if (gHideArms.load())
-            hide({"leftArm", "rightArm", "leftSleeve", "rightSleeve", "leftItem", "rightItem",
-                  "leftarm", "rightarm", "leftsleeve", "rightsleeve", "leftitem", "rightitem",
-                  "leftarmarmor", "rightarmarmor", "leftArmArmor", "rightArmArmor"});
+        if (gHideArms.load()) hideArmBones(vec);
         if (jacket) hide({"jacket"});
         if (sleeves) hide({"leftSleeve", "rightSleeve", "leftsleeve", "rightsleeve"});
         if (pants) hide({"leftPants", "rightPants", "leftpants", "rightpants"});
