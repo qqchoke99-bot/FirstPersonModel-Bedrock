@@ -46,8 +46,8 @@ std::string gCfgPath;
 std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
 std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
 std::string gHeld;               // guarded by gLock
-std::atomic<int> gBoneDumps{3};
-std::atomic<int> gCamDumps{5};
+std::atomic<int> gBoneDumps{0};   // debug dumps off for release
+std::atomic<int> gCamDumps{0};
 std::atomic<unsigned> gCamCalls{0};
 
 void (*oSetupCamera)(void*, void*, float);
@@ -81,8 +81,12 @@ bool safeRead(const void* src, void* dst, std::size_t n) {
 }
 
 // Once per frame: decide what to draw from the held item and settings.
+// Held-item read is OFF: calling the carried-item vtable slot while the world loads
+// crashed the game (crash on world load, v0.5 onward). Hands/items modes need it back.
+constexpr bool kReadHeldItem = false;
+
 void updateMode(void* client) {
-    void* actor = localPlayer(client);
+    void* actor = kReadHeldItem ? localPlayer(client) : nullptr;
     std::string name;
     if (actor && !headhide::actorIsUi(actor)) {
         auto vt = *reinterpret_cast<void***>(actor);
@@ -390,8 +394,6 @@ void applySetting(std::string_view key, std::string_view value) {
         if (!gCfg.save(gCfgPath)) pl::log::Logger::getOrCreate("FPM").error("cannot save {}", gCfgPath);
     }
     pl::log::Logger::getOrCreate("FPM").info("set {}={}", std::string(key), std::string(value));
-    gBoneDumps = 3; // dump again after every change
-    gCamDumps = 5;
     gMenu.setSchema(kMenuId, buildSchema(snapshot()));
 }
 
