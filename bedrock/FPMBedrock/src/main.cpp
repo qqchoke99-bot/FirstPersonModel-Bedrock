@@ -485,6 +485,7 @@ void openScreen() {
         [] { return snapshot().dump(); },
         [] { std::lock_guard lock(gLock); return gHeld; },
         [](const std::string& k, const std::string& v) { applySetting(k, v); },
+        [](const char* step) { crumb(step); },
     };
     if (!fpm::ui::open(cb)) pl::log::Logger::getOrCreate("FPM").error("cannot open the settings screen");
 }
