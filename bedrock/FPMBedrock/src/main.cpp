@@ -44,7 +44,6 @@ bool (*gActorFlag)(void*, int);
 
 std::mutex gLock;            // menu thread vs render thread
 fpm::Settings gCfg;
-std::string gCfgPath;
 
 // Breadcrumb trail for crashes that leave no tombstone: fpm_log.txt in the mod folder.
 // Each line is written with open/append/close, so it survives a sudden crash.
@@ -62,6 +61,7 @@ void crumbOnce(std::atomic<bool>& done, const char* what) {
 std::atomic<bool> gSeenPerspective{false}, gSeenRender{false}, gSeenCamera{false},
     gSeenHands{false}, gSeenBones{false}, gSeenArmHide{false}, gSeenBodyPush{false};
 std::atomic<unsigned> gRenderFrames{0};
+std::string gCfgPath;
 std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
 std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
 std::string gHeld;               // guarded by gLock
@@ -100,12 +100,22 @@ bool safeRead(const void* src, void* dst, std::size_t n) {
 }
 
 // Once per frame: decide what to draw from the held item and settings.
-// Held-item read is OFF: calling the carried-item vtable slot while the world loads
-// crashed the game (crash on world load, v0.5 onward). Hands/items modes need it back.
-constexpr bool kReadHeldItem = false;
 
 void updateMode(void* client) {
-    void* actor = kReadHeldItem ? localPlayer(client) : nullptr;
+    // getCarriedItem (26.62) follows actor+0x590 -> +0xB8 -> vtable without null checks, so
+    // wait for a settled world and check that chain first. Off again after every restart.
+    static unsigned frames = 0;
+    bool wanted;
+    { std::lock_guard lock(gLock); wanted = gCfg.readHeld; }
+    frames = localPlayer(client) ? frames + 1 : 0;
+    void* actor = wanted && frames > 300 ? localPlayer(client) : nullptr;
+    if (actor) {
+        void *inventory = nullptr, *container = nullptr, *table = nullptr;
+        if (!safeRead(static_cast<char*>(actor) + 0x590, &inventory, sizeof inventory) || !inventory ||
+            !safeRead(static_cast<char*>(inventory) + 0xB8, &container, sizeof container) || !container ||
+            !safeRead(container, &table, sizeof table) || !table)
+            actor = nullptr;
+    }
     std::string name;
     if (actor && !headhide::actorIsUi(actor)) {
         auto vt = *reinterpret_cast<void***>(actor);
@@ -228,59 +238,78 @@ void dumpBones(void* vec) {
                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]);
     }
 }
-// Fixed arm pose, values from the device log (standard geometry):
-// position (-5,-2,0) right / (5,-2,0) left, rotation 0, scale 1. Absolute writes only.
-void resetArmRotation(void* vec) {
-    auto* v = static_cast<headhide::BoneVector*>(vec);
-    if (!v->begin || v->end <= v->begin) return;
+bool validBones(const headhide::BoneVector* v) {
+    if (!v->begin || v->end <= v->begin) return false;
     const std::size_t bytes = v->end - v->begin;
-    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
+    return bytes % headhide::kBoneStride == 0 && bytes / headhide::kBoneStride <= headhide::kMaxBones;
+}
+
+bool isAny(char* bone, std::initializer_list<const char*> names) {
+    for (const char* name : names)
+        if (headhide::boneNameIs(bone, name)) return true;
+    return false;
+}
+
+// Bedrock poses the local arms with its first-person animation. The legs still use the
+// third-person walk, and a walking arm moves with the opposite leg at ~0.7 of its angle.
+// Only absolute values are written, so nothing accumulates.
+void swingArms(void* vec, bool holding) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!validBones(v)) return;
+    float leftLeg = 0.0f, rightLeg = 0.0f;
+    bool legs = false;
     for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
-        const bool right = headhide::boneNameIs(b, "rightarm") || headhide::boneNameIs(b, "rightArm");
-        if (!right && !headhide::boneNameIs(b, "leftarm") && !headhide::boneNameIs(b, "leftArm")) continue;
-        float t[9]; // position, rotation, scale
+        float* out = isAny(b, {"leftleg", "leftLeg"}) ? &leftLeg
+                   : isAny(b, {"rightleg", "rightLeg"}) ? &rightLeg : nullptr;
+        if (!out) continue;
+        std::memcpy(out, b + headhide::kBoneWorld + 0x0C, sizeof *out); // rotation x, degrees
+        legs = true;
+    }
+    if (!legs) return;
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
+        const bool right = isAny(b, {"rightarm", "rightArm"});
+        if (!right && !isAny(b, {"leftarm", "leftArm"})) continue;
+        float t[6]; // position, rotation
         std::memcpy(t, b + headhide::kBoneWorld, sizeof t);
-        const bool collapsed = t[6] == 0.0f && t[7] == 0.0f && t[8] == 0.0f;
-        // some skeletons in the log keep x = 0 here (pivot lives in the parent): leave those at 0
-        if (collapsed || t[0] != 0.0f) t[0] = right ? -5.0f : 5.0f;
-        t[1] = -2.0f; t[2] = 0.0f;
-        t[3] = t[4] = t[5] = 0.0f;
-        t[6] = t[7] = t[8] = 1.0f;
+        if (t[0] != 0.0f) t[0] = right ? -5.0f : 5.0f;
+        t[1] = -2.0f;
+        t[2] = 0.0f;
+        t[3] = (right ? leftLeg : rightLeg) * 0.7f;
+        if (right && holding) t[3] = t[3] * 0.5f - 18.0f; // vanilla third-person hold
+        t[4] = t[5] = 0.0f;
         std::memcpy(b + headhide::kBoneWorld, t, sizeof t);
     }
 }
-// Same technique as Byak's FirstPersonBody: push waist and legs back (+Z = behind).
-// Added on top of the animated value (sneaking moves the legs), and remembered
-// per bone so a cached transform is never offset twice.
-// Arms, sleeves and armor are not drawn: their geometry scale is zeroed every frame
-// (absolute writes, so it never stacks or flickers). Positions and animation are kept, and
-// held items are never touched. Collapsing the whole matrix instead zeroed the item bones
-// and froze the arms, which crashed when holding an item.
-void hideArmBones(void* vec) {
-    crumbOnce(gSeenArmHide, "first use: arm hide");
+
+// Stop parts from being visible by scale alone: position and rotation stay animated.
+// The original scale is remembered and put back, because transforms can be cached.
+void setVisible(void* vec, std::initializer_list<const char*> names, bool visible) {
     auto* v = static_cast<headhide::BoneVector*>(vec);
-    if (!v->begin || v->end <= v->begin) return;
-    const std::size_t bytes = v->end - v->begin;
-    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
-    const float zero = 0.0f;
-    const float zeros3[3] = {0.0f, 0.0f, 0.0f};
+    if (!validBones(v)) return;
+    struct Scale { float v[3]; };
+    thread_local std::unordered_map<const char*, Scale> saved;
+    if (saved.size() > 512) saved.clear();
     for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
-        bool match = false;
-        for (const char* name : {"leftArm", "rightArm", "leftarm", "rightarm", "leftSleeve", "rightSleeve",
-                                 "leftsleeve", "rightsleeve", "leftArmArmor", "rightArmArmor",
-                                 "leftarmarmor", "rightarmarmor"})
-            match = match || headhide::boneNameIs(b, name);
-        if (!match) continue;
-        // 3x3 part of the row-major matrix (translation row kept), then world scale
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                std::memcpy(b + headhide::kBoneMatrix + r * 0x10 + c * sizeof(float), &zero, sizeof zero);
-        std::memcpy(b + headhide::kBoneWorld + 6 * sizeof(float), zeros3, sizeof zeros3);
+        if (!isAny(b, names)) continue;
+        char* at = b + headhide::kBoneWorld + 0x18;
+        Scale now;
+        std::memcpy(now.v, at, sizeof now);
+        const bool zero = now.v[0] == 0.0f && now.v[1] == 0.0f && now.v[2] == 0.0f;
+        if (!visible) {
+            if (!zero) saved[b] = now;
+            const Scale none{};
+            std::memcpy(at, &none, sizeof none);
+        } else if (const auto it = saved.find(b); it != saved.end()) {
+            if (zero) std::memcpy(at, &it->second, sizeof(Scale));
+            saved.erase(it);
+        }
     }
 }
 
+// Same technique as Byak's FirstPersonBody: push waist and legs back (+Z = behind).
+// Added on top of the animated value (sneaking moves the legs), and remembered
+// per bone so a cached transform is never offset twice.
 void moveBodyBack(void* vec, float units) {
-    crumbOnce(gSeenBodyPush, "first use: body push");
     auto* v = static_cast<headhide::BoneVector*>(vec);
     if (!v->begin || v->end <= v->begin) return;
     const std::size_t bytes = v->end - v->begin;
@@ -311,13 +340,11 @@ void* hBones(void* self, int hierarchy, int missingOk) {
     {
         dumpBones(vec); // before anything is hidden
         headhide::hideHeadBones(vec);
-        auto hide = [&](std::initializer_list<const char*> bones) {
-            for (const char* bone : bones) headhide::hideNamedBone(vec, bone);
-        };
-        bool jacket, sleeves, pants, fixArms;
+        bool jacket, sleeves, pants, naturalArms, holding;
         {
             std::lock_guard lock(gLock);
-            fixArms = gCfg.fixArms;
+            naturalArms = gCfg.naturalArms;
+            holding = !gHeld.empty();
             jacket = gCfg.hideJacket; sleeves = gCfg.hideSleeves; pants = gCfg.hidePants;
         }
         {
@@ -330,13 +357,17 @@ void* hBones(void* self, int hierarchy, int missingOk) {
                        : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
                                   : fpm::kStand + gCfg.xOffset / 100.0f;
             }
+            crumbOnce(gSeenBodyPush, "first use: body push");
             moveBodyBack(vec, fpm::toModelUnits(blocks));
         }
-        if (fixArms && !gHideArms.load()) resetArmRotation(vec);
-        if (gHideArms.load()) hideArmBones(vec);
-        if (jacket) hide({"jacket"});
-        if (sleeves) hide({"leftSleeve", "rightSleeve", "leftsleeve", "rightsleeve"});
-        if (pants) hide({"leftPants", "rightPants", "leftpants", "rightpants"});
+        const bool hideArms = gHideArms.load();
+        if (hideArms) crumbOnce(gSeenArmHide, "first use: arm hide");
+        if (naturalArms && !hideArms) swingArms(vec, holding);
+        setVisible(vec, {"leftarm", "rightarm", "leftArm", "rightArm", "leftitem", "rightitem", "leftItem",
+                         "rightItem", "leftarmarmor", "rightarmarmor", "leftArmArmor", "rightArmArmor"}, !hideArms);
+        setVisible(vec, {"leftsleeve", "rightsleeve", "leftSleeve", "rightSleeve"}, !hideArms && !sleeves);
+        setVisible(vec, {"jacket"}, !jacket);
+        setVisible(vec, {"leftpants", "rightpants", "leftPants", "rightPants"}, !pants);
     }
     return vec;
 }
@@ -401,7 +432,8 @@ constexpr Row kRows[] = {
     {"camOffY", "Camera up (cm, 0 = default)", "offset", -100, 100},
     {"handsMode", "Vanilla Hands (0 off, 1 all, 2 double, 3 items)", "hands", 0, 3},
     {"dynamicMode", "Dynamic hands", "hands", 0, 0},
-    {"fixArms", "Fixed arm pose", "hands", 0, 0},
+    {"naturalArms", "Natural arm swing", "hands", 0, 0},
+    {"readHeld", "Read held item (test, resets on restart)", "hands", 0, 0},
     {"hideJacket", "Hide jacket", "layers", 0, 0},
     {"hideSleeves", "Hide sleeves", "layers", 0, 0},
     {"hidePants", "Hide pants", "layers", 0, 0},
@@ -479,6 +511,7 @@ public:
         gCfgPath = (dir / "fpm.cfg").string();
         gCfg.load(gCfgPath);
         crumb("load: settings read");
+        gCfg.readHeld = false; // a crash must not repeat on the next start
         crumb("load: resolving signatures");
         if (!resolve(gActorFlag, kActorFlagSig)) return fail("actorFlag");
         if (!resolve(gMatrixTop, "0A ?? 42 A9 E8 03 00 AA 0B 04 40 F9 29 01 0A 8B")) return fail("matrixTop");

@@ -76,7 +76,8 @@ public final class SettingsScreen implements Runnable {
         final String[] modes = {"Off", "All", "All double", "Items"};
         final int mode = Integer.parseInt(cfg.get("handsMode"));
         button(box, "Mode: " + modes[mode], v -> set(scroll, "handsMode", String.valueOf((mode + 1) % 4)));
-        check(box, "fixArms", "Fixed arm pose");
+        check(box, "naturalArms", "Natural arm swing");
+        check(box, "readHeld", "Read held item (test)");
         check(box, "dynamicMode", "Dynamic (body arms when looking down)");
         items(box, scroll, "autoVanillaHands", "Items that use vanilla hands");
         items(box, scroll, "disableItems", "Items that disable the mod");

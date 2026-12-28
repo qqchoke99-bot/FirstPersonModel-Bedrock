@@ -13,7 +13,7 @@ enum Hands { kHandsOff, kHandsAll, kHandsDouble, kHandsItems };
 
 struct Settings {
     bool enabled = true, enabledByDefault = true, dynamicMode = true, noDither = true;
-    bool fixArms = false;
+    bool naturalArms = true, readHeld = false;
     bool hideJacket = false, hideSleeves = false, hidePants = false;
     int xOffset = 9, sneakXOffset = -5, sitXOffset = 0; // 34 / 22 cm, as FirstPersonBody // cm, -40..40, as in Java FPM
     int camOffX = 0, camOffY = 0;                      // cm, 0 = vanilla camera
@@ -22,7 +22,7 @@ struct Settings {
 
     template <class F> void visit(F&& f) {
         f("enabled", enabled); f("enabledByDefault", enabledByDefault); f("dynamicMode", dynamicMode);
-        f("noDither", noDither); f("fixArms", fixArms); f("hideJacket", hideJacket); f("hideSleeves", hideSleeves);
+        f("noDither", noDither); f("naturalArms", naturalArms); f("readHeld", readHeld); f("hideJacket", hideJacket); f("hideSleeves", hideSleeves);
         f("hidePants", hidePants);
         f("xOffset", xOffset, -40, 40); f("sneakXOffset", sneakXOffset, -40, 40);
         f("sitXOffset", sitXOffset, -40, 40); f("camOffX", camOffX, -100, 100);
