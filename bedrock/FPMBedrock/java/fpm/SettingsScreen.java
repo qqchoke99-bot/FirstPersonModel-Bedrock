@@ -79,8 +79,7 @@ public final class SettingsScreen implements Runnable {
         check(box, "naturalArms", "Natural arm swing");
         check(box, "readHeld", "Read held item (test)");
         check(box, "dynamicMode", "Dynamic (body arms when looking down)");
-        items(box, scroll, "autoVanillaHands", "Items that use vanilla hands");
-        items(box, scroll, "disableItems", "Items that disable the mod");
+        button(box, "Items\u2026  (vanilla hands / disable mod)", v -> itemMenu(""));
 
         header(box, "Hidden layers");
         check(box, "hideJacket", "Jacket");
@@ -98,31 +97,84 @@ public final class SettingsScreen implements Runnable {
         build(scroll);
     }
 
-    private void items(LinearLayout box, final ScrollView scroll, final String key, String title) {
-        header(box, title);
-        final LinkedHashSet<String> set = new LinkedHashSet<>();
-        for (String s : cfg.get(key).split("[, ]+")) if (!s.isEmpty()) set.add(s);
-        for (final String item : set)
-            button(box, "\u2715  " + item, v -> {
-                set.remove(item);
-                set(scroll, key, String.join(",", set));
-            });
+    private static final String[] PRESETS = ("torch,soul_torch,lantern,shield,bow,crossbow,trident,mace,"
+            + "spyglass,filled_map,compass,recovery_compass,clock,fishing_rod,elytra,totem_of_undying,"
+            + "wooden_sword,stone_sword,iron_sword,diamond_sword,netherite_sword,iron_pickaxe,diamond_pickaxe,"
+            + "iron_axe,diamond_axe,goat_horn,brush,ender_pearl,snowball").split(",");
+
+    private Set<String> load(String key) {
+        Set<String> set = new LinkedHashSet<>();
+        for (String line : nativeGet().split("\n"))
+            if (line.startsWith(key + "="))
+                for (String s : line.substring(key.length() + 1).split("[, ]+")) if (!s.isEmpty()) set.add(s);
+        return set;
+    }
+
+    private static String bare(String id) { return id.substring(id.indexOf(':') + 1); }
+
+    private static boolean has(Set<String> set, String id) { return set.contains(id) || set.contains(bare(id)); }
+
+    // 0 normal, 1 vanilla hands, 2 mod disabled
+    private void setState(String id, int state) {
+        String[] keys = {"autoVanillaHands", "disableItems"};
+        for (int i = 0; i < 2; i++) {
+            Set<String> set = load(keys[i]);
+            set.remove(id);
+            set.remove(bare(id));
+            if (state == i + 1) set.add(id);
+            nativeSet(keys[i], String.join(",", set));
+        }
+    }
+
+    private static int state(Set<String> hands, Set<String> off, String id) {
+        return has(off, id) ? 2 : has(hands, id) ? 1 : 0;
+    }
+
+    private void itemMenu(String query) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(32, 16, 32, 16);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(box);
+        final AlertDialog menu = new AlertDialog.Builder(activity).setTitle("Items")
+                .setView(scroll).setPositiveButton("Back", null).create();
+
         final EditText input = new EditText(activity);
-        input.setHint("item id, e.g. minecraft:torch");
+        input.setHint("search, or type an id like ns:item");
         input.setSingleLine(true);
+        input.setText(query);
         box.addView(input);
-        button(box, "Add typed item", v -> {
-            String s = input.getText().toString().trim().toLowerCase(Locale.ROOT);
-            if (s.isEmpty()) return;
-            set.add(s);
-            set(scroll, key, String.join(",", set));
+        button(box, "Search", v -> {
+            menu.dismiss();
+            itemMenu(input.getText().toString().trim().toLowerCase(Locale.ROOT));
         });
-        final String held = nativeHeld();
-        if (!held.isEmpty())
-            button(box, "Add held item: " + held, v -> {
-                set.add(held);
-                set(scroll, key, String.join(",", set));
+
+        final Set<String> hands = load("autoVanillaHands"), off = load("disableItems");
+        Set<String> ids = new LinkedHashSet<>();
+        String held = nativeHeld();
+        if (!held.isEmpty()) ids.add(held);
+        ids.addAll(off);
+        ids.addAll(hands);
+        ids.addAll(load("seenItems"));
+        for (String p : PRESETS) ids.add("minecraft:" + p);
+        if (query.contains(":")) ids.add(query);
+
+        final String[] names = {"Normal", "Vanilla Hands", "Disable Mod"};
+        Set<String> shown = new HashSet<>();
+        for (final String id : ids) {
+            if (!id.contains(query) || !shown.add(bare(id))) continue;
+            final int[] now = {state(hands, off, id)};
+            final Button b = new Button(activity);
+            b.setAllCaps(false);
+            b.setText(id + "\n[ " + names[now[0]] + " ]");
+            b.setOnClickListener(v -> {
+                now[0] = (now[0] + 1) % 3;
+                setState(id, now[0]);
+                b.setText(id + "\n[ " + names[now[0]] + " ]");
             });
+            box.addView(b);
+        }
+        menu.show();
     }
 
     private void header(LinearLayout box, String text) {

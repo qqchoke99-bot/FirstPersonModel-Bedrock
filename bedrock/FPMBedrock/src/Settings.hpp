@@ -18,6 +18,7 @@ struct Settings {
     int xOffset = 9, sneakXOffset = -5, sitXOffset = 0; // 34 / 22 cm, as FirstPersonBody // cm, -40..40, as in Java FPM
     int camOffX = 0, camOffY = 0;                      // cm, 0 = vanilla camera
     int handsMode = kHandsOff;
+    std::string seenItems; // items held so far, offered in the item menu
     std::string autoVanillaHands, disableItems = "exposure:camera";
 
     template <class F> void visit(F&& f) {
@@ -28,6 +29,7 @@ struct Settings {
         f("sitXOffset", sitXOffset, -40, 40); f("camOffX", camOffX, -100, 100);
         f("camOffY", camOffY, -100, 100); f("handsMode", handsMode, 0, 3);
         f("autoVanillaHands", autoVanillaHands); f("disableItems", disableItems);
+        f("seenItems", seenItems);
     }
     bool set(std::string_view key, std::string_view value) {
         const std::string v(value);

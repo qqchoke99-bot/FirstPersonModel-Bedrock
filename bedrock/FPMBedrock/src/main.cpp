@@ -128,6 +128,11 @@ void updateMode(void* client) {
 
     std::lock_guard lock(gLock);
     gHeld = name;
+    if (!name.empty() && (',' + gCfg.seenItems + ',').find(',' + name + ',') == std::string::npos &&
+        gCfg.seenItems.size() < 4000) {
+        gCfg.seenItems += (gCfg.seenItems.empty() ? "" : ",") + name;
+        gCfg.save(gCfgPath); // only when a new item shows up
+    }
     const bool listed = fpm::listHas(gCfg.autoVanillaHands, name);
     int mode = gCfg.handsMode;
     if (gCfg.dynamicMode && gPitch.load() > 30.0f) mode = fpm::kHandsOff;
