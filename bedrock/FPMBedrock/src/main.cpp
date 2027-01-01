@@ -81,6 +81,7 @@ void* localPlayer(void* client) {
     return reinterpret_cast<void* (*)(void*)>(vt[0xF8 / 8])(client);
 }
 
+bool (*gIsRiding)(void*);
 bool flag(void* actor, int id) { return gActorFlag(static_cast<char*>(actor) + 8, id); }
 
 bool active(void* client) {
@@ -88,8 +89,14 @@ bool active(void* client) {
     if (!actor || headhide::actorIsUi(actor) || gOff.load()) return false;
     fpm::State s{};
     s.firstPerson = gPerspective.load() == 0;
+    // flag ids read from the game's own Molang queries (26.62)
     s.gliding = flag(actor, 32);
-    // not handled yet: sleeping, riptide, swim transition, spyglass
+    s.sleeping = flag(actor, 76);
+    if (flag(actor, 4)) {
+        std::lock_guard lock(gLock);
+        s.scoping = fpm::listHas("spyglass", gHeld);
+    }
+    // not handled yet: riptide, swim transition
     return fpm::isActive(s);
 }
 
@@ -138,9 +145,11 @@ void updateMode(void* client) {
     if (gCfg.dynamicMode && gPitch.load() > 30.0f) mode = fpm::kHandsOff;
     const bool vanilla = listed || mode == fpm::kHandsAll || mode == fpm::kHandsDouble ||
                          (mode == fpm::kHandsItems && !name.empty());
+    const bool swimming = actor && !headhide::actorIsUi(actor) && flag(actor, 57);
     gOff = !gCfg.enabled || fpm::listHas(gCfg.disableItems, name);
-    gVanillaHands = vanilla;
-    gHideArms = vanilla && (listed || mode != fpm::kHandsDouble);
+    const bool hands = vanilla && !(gCfg.skipSwimming && swimming && !listed);
+    gVanillaHands = hands;
+    gHideArms = hands && (listed || mode != fpm::kHandsDouble);
 }
 
 // Column-major view matrix: move the camera by a yaw-relative world offset.
@@ -173,14 +182,18 @@ void hSetupCamera(void* self, void* camera, float dt) {
     if (!view) return;
     const float sinDown = view[6] < -1.0f ? -1.0f : view[6] > 1.0f ? 1.0f : view[6];
     gPitch = std::asin(sinDown) * 57.29578f;
-    if (!active(client)) return;
+    // camera offsets also apply while sleeping or gliding, where the body is hidden
     void* actor = localPlayer(client);
-    const bool sneaking = flag(actor, 1), riding = flag(actor, 2);
+    if (!actor || headhide::actorIsUi(actor) || gPerspective.load() != 0) return;
+    const bool sneaking = flag(actor, 1), riding = gIsRiding(actor);
     float right, up, forward;
     {
         std::lock_guard lock(gLock);
         right = gCfg.camOffX / 100.0f;
-        up = gCfg.camOffY / 100.0f;
+        if (!gCfg.enabled) return;
+        const int pose = flag(actor, 76) ? gCfg.camSleepY : flag(actor, 57) ? gCfg.camSwimY
+                         : riding ? gCfg.camSitY : sneaking ? gCfg.camSneakY : 0;
+        up = (gCfg.camOffY + pose) / 100.0f;
         forward = 0.0f;
     }
     float* cached = reinterpret_cast<float*>(base + 0xEB0);
@@ -354,7 +367,7 @@ void* hBones(void* self, int hierarchy, int missingOk) {
         }
         {
             void* actor = localPlayer(client);
-            const bool sneaking = flag(actor, 1), riding = flag(actor, 2);
+            const bool sneaking = flag(actor, 1), riding = gIsRiding(actor);
             float blocks;
             {
                 std::lock_guard lock(gLock);
@@ -362,6 +375,7 @@ void* hBones(void* self, int hierarchy, int missingOk) {
                        : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
                                   : fpm::kStand + gCfg.xOffset / 100.0f;
             }
+            if (flag(actor, 57)) blocks = 0.0f; // horizontal model: z is no longer "behind"
             crumbOnce(gSeenBodyPush, "first use: body push");
             moveBodyBack(vec, fpm::toModelUnits(blocks));
         }
@@ -435,10 +449,15 @@ constexpr Row kRows[] = {
     {"sitXOffset", "Body offset: sitting (cm)", "offset", -40, 40},
     {"camOffX", "Camera right (cm, 0 = default)", "offset", -100, 100},
     {"camOffY", "Camera up (cm, 0 = default)", "offset", -100, 100},
+    {"camSneakY", "Camera up while sneaking", "offset", -150, 150},
+    {"camSwimY", "Camera up while swimming", "offset", -150, 150},
+    {"camSitY", "Camera up while sitting", "offset", -150, 150},
+    {"camSleepY", "Camera up while sleeping", "offset", -150, 150},
+    {"skipSwimming", "No vanilla hands while swimming", "hands", 0, 0},
     {"handsMode", "Vanilla Hands (0 off, 1 all, 2 double, 3 items)", "hands", 0, 3},
     {"dynamicMode", "Dynamic hands", "hands", 0, 0},
     {"naturalArms", "Natural arm swing", "hands", 0, 0},
-    {"readHeld", "Read held item (test, resets on restart)", "hands", 0, 0},
+    {"itemRead", "Read held item", "hands", 0, 0},
     {"hideJacket", "Hide jacket", "layers", 0, 0},
     {"hideSleeves", "Hide sleeves", "layers", 0, 0},
     {"hidePants", "Hide pants", "layers", 0, 0},
@@ -517,9 +536,10 @@ public:
         gCfgPath = (dir / "fpm.cfg").string();
         gCfg.load(gCfgPath);
         crumb("load: settings read");
-        gCfg.readHeld = false; // a crash must not repeat on the next start
         crumb("load: resolving signatures");
         if (!resolve(gActorFlag, kActorFlagSig)) return fail("actorFlag");
+        if (!resolve(gIsRiding, "FD 7B BF A9 FD 03 00 91 ?? ?? ?? 97 1F 00 00 F1 E0 07 9F 1A FD 7B C1 A8 C0 03 5F D6 09 08 40 F9"))
+            return fail("isRiding");
         if (!resolve(gMatrixTop, "0A ?? 42 A9 E8 03 00 AA 0B 04 40 F9 29 01 0A 8B")) return fail("matrixTop");
         if (!resolve(gCameraDeps, "FF 43 05 D1 FD 7B 11 A9 FC 93 00 F9 F6 57 13 A9 F4 4F 14 A9 FD 43 04 91 55 D0 3B D5 F3 03 00 AA A8 16 40 F9 A8 83 1F F8 ?? ?? ?? ?? E8 03 01 91 ?? ?? ?? ?? E0 07 42 AD 76 F2 04 91 E3 33 40 FD")) return fail("cameraDeps");
         if (!resolve(gItemName, "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 08 04 40 F9 28 01 00 B4 13 01 40 F9 F3 00 00 B4 E0 03 13 AA")) return fail("itemName");

@@ -1,7 +1,10 @@
 package fpm;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -14,7 +17,7 @@ public final class SettingsScreen implements Runnable {
     static native String nativeHeld();
     static native void nativeSet(String key, String value);
 
-    private static AlertDialog dialog;
+    private static Dialog dialog;
     private Activity activity;
     private final Map<String, String> cfg = new HashMap<>();
 
@@ -25,13 +28,50 @@ public final class SettingsScreen implements Runnable {
             activity = currentActivity();
             if (activity == null || (dialog != null && dialog.isShowing())) return;
             ScrollView scroll = new ScrollView(activity);
-            dialog = new AlertDialog.Builder(activity).setTitle("First Person Model")
-                    .setView(scroll).setPositiveButton("Done", null).create();
+            dialog = screen("First Person Model", scroll);
             build(scroll);
             dialog.show();
         } catch (Throwable t) {
             android.util.Log.e("FPM", "settings screen failed", t);
         }
+    }
+
+    // Java-edition look: dimmed game, centred title, stone buttons, "Done" at the bottom.
+    private Dialog screen(String title, ScrollView scroll) {
+        final Dialog d = new Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xD0101010);
+        root.setPadding(48, 24, 48, 24);
+        TextView t = text(title, 20);
+        root.addView(t);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        button(root, "Done", v -> d.dismiss());
+        d.setContentView(root);
+        return d;
+    }
+
+    private TextView text(String value, int size) {
+        TextView t = new TextView(activity);
+        t.setText(value);
+        style(t, size);
+        t.setPadding(0, 16, 0, 12);
+        return t;
+    }
+
+    private static void style(TextView t, int size) {
+        t.setTextSize(size);
+        t.setTextColor(0xFFFFFFFF);
+        t.setShadowLayer(0.1f, 3f, 3f, 0xFF3F3F3F);
+        t.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        t.setGravity(Gravity.CENTER);
+    }
+
+    private static GradientDrawable stone(int fill) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setStroke(4, 0xFF000000);
+        return g;
     }
 
     private static Activity currentActivity() throws Exception {
@@ -62,29 +102,34 @@ public final class SettingsScreen implements Runnable {
 
         header(box, "General");
         check(box, "enabled", "Enabled");
-        check(box, "enabledByDefault", "Enabled on game start");
-        check(box, "noDither", "Disable mob dithering");
+        check(box, "enabledByDefault", "Enabled on start");
+        check(box, "noDither", "No mob dithering");
         header(box, "Body offset (cm)");
         slider(box, "xOffset", "Standing", 40);
         slider(box, "sneakXOffset", "Sneaking", 40);
         slider(box, "sitXOffset", "Sitting", 40);
-        header(box, "Camera offset (cm, 0 = default)");
+        header(box, "Camera height (cm, 0 = vanilla)");
         slider(box, "camOffX", "Right / left", 100);
-        slider(box, "camOffY", "Up / down", 100);
+        slider(box, "camOffY", "All poses", 100);
+        slider(box, "camSneakY", "Sneaking", 150);
+        slider(box, "camSwimY", "Swimming", 150);
+        slider(box, "camSitY", "Sitting", 150);
+        slider(box, "camSleepY", "Sleeping", 150);
 
         header(box, "Vanilla Hands");
         final String[] modes = {"Off", "All", "All double", "Items"};
         final int mode = Integer.parseInt(cfg.get("handsMode"));
         button(box, "Mode: " + modes[mode], v -> set(scroll, "handsMode", String.valueOf((mode + 1) % 4)));
+        check(box, "dynamicMode", "Dynamic hands");
+        check(box, "skipSwimming", "Skip while swimming");
         check(box, "naturalArms", "Natural arm swing");
-        check(box, "readHeld", "Read held item (test)");
-        check(box, "dynamicMode", "Dynamic (body arms when looking down)");
-        button(box, "Items\u2026  (vanilla hands / disable mod)", v -> itemMenu(""));
+        check(box, "itemRead", "Read held item");
+        button(box, "Items\u2026", v -> itemMenu(""));
 
         header(box, "Hidden layers");
-        check(box, "hideJacket", "Jacket");
-        check(box, "hideSleeves", "Sleeves");
-        check(box, "hidePants", "Pants");
+        check(box, "hideJacket", "Hide jacket");
+        check(box, "hideSleeves", "Hide sleeves");
+        check(box, "hidePants", "Hide pants");
 
         final int y = scroll.getScrollY();
         scroll.removeAllViews();
@@ -136,8 +181,7 @@ public final class SettingsScreen implements Runnable {
         box.setPadding(32, 16, 32, 16);
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(box);
-        final AlertDialog menu = new AlertDialog.Builder(activity).setTitle("Items")
-                .setView(scroll).setPositiveButton("Back", null).create();
+        final Dialog menu = screen("Items: tap to change", scroll);
 
         final EditText input = new EditText(activity);
         input.setHint("search, or type an id like ns:item");
@@ -164,46 +208,50 @@ public final class SettingsScreen implements Runnable {
         for (final String id : ids) {
             if (!id.contains(query) || !shown.add(bare(id))) continue;
             final int[] now = {state(hands, off, id)};
-            final Button b = new Button(activity);
-            b.setAllCaps(false);
+            final Button b = button(box, "", null);
             b.setText(id + "\n[ " + names[now[0]] + " ]");
             b.setOnClickListener(v -> {
                 now[0] = (now[0] + 1) % 3;
                 setState(id, now[0]);
                 b.setText(id + "\n[ " + names[now[0]] + " ]");
             });
-            box.addView(b);
         }
         menu.show();
     }
 
-    private void header(LinearLayout box, String text) {
-        TextView t = new TextView(activity);
-        t.setText(text);
-        t.setTextSize(18);
-        t.setPadding(0, 24, 0, 8);
+    private void header(LinearLayout box, String value) {
+        TextView t = text(value, 16);
+        t.setTextColor(0xFFFFFF55);
         box.addView(t);
     }
 
-    private void button(LinearLayout box, String text, View.OnClickListener click) {
+    private Button button(LinearLayout box, String value, View.OnClickListener click) {
         Button b = new Button(activity);
-        b.setText(text);
+        b.setText(value);
         b.setAllCaps(false);
+        style(b, 14);
+        b.setBackground(stone(0xFF6E6E6E));
         b.setOnClickListener(click);
-        box.addView(b);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.setMargins(0, 6, 0, 6);
+        box.addView(b, p);
+        return b;
     }
 
-    private void check(LinearLayout box, final String key, String label) {
-        CheckBox c = new CheckBox(activity);
-        c.setText(label);
-        c.setChecked("true".equals(cfg.get(key)));
-        c.setOnCheckedChangeListener((v, on) -> nativeSet(key, String.valueOf(on)));
-        box.addView(c);
+    private void check(LinearLayout box, final String key, final String label) {
+        final boolean[] on = {"true".equals(cfg.get(key))};
+        final Button b = button(box, label + ": " + (on[0] ? "ON" : "OFF"), null);
+        b.setOnClickListener(v -> {
+            on[0] = !on[0];
+            nativeSet(key, String.valueOf(on[0]));
+            b.setText(label + ": " + (on[0] ? "ON" : "OFF"));
+        });
     }
 
     private void slider(LinearLayout box, final String key, final String label, final int range) {
-        final TextView t = new TextView(activity);
+        final TextView t = text("", 14);
         SeekBar bar = new SeekBar(activity);
+        bar.setBackground(stone(0xFF2B2B2B));
         int value = Integer.parseInt(cfg.get(key));
         t.setText(label + ": " + value);
         bar.setMax(range * 2);
