@@ -64,6 +64,7 @@ std::atomic<unsigned> gRenderFrames{0};
 std::string gCfgPath;
 std::atomic<bool> gOff{false}, gVanillaHands{false}, gHideArms{false};
 std::atomic<float> gPitch{0.0f}; // degrees, positive = looking down
+std::atomic<float> gHeadPitch{0.0f};
 std::string gHeld;               // guarded by gLock
 std::atomic<int> gBoneDumps{0};   // debug dumps off for release
 std::atomic<int> gCamDumps{0};
@@ -106,6 +107,22 @@ bool safeRead(const void* src, void* dst, std::size_t n) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
 }
 
+// The item also stores "namespace:name" near its short name; find it with safe reads only.
+std::string fullName(const void* ref, const std::string& shortName) {
+    static std::unordered_map<std::string, std::string> cache;
+    static const void* lastRef = nullptr;
+    const auto hit = cache.find(shortName);
+    if (hit != cache.end() && ref == lastRef) return hit->second;
+    lastRef = ref;
+    const std::string tail = ":" + shortName;
+    for (int off = -0x80; off <= 0x180; off += 8) {
+        const std::string s = fpm::hashedStringName(static_cast<const char*>(ref) + off, safeRead);
+        if (s.size() > tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0)
+            return cache[shortName] = s;
+    }
+    return cache[shortName] = shortName;
+}
+
 // Once per frame: decide what to draw from the held item and settings.
 
 void updateMode(void* client) {
@@ -129,7 +146,11 @@ void updateMode(void* client) {
         // LocalPlayer vtable +0x270 = getCarriedItem (checked against the 26.62 binary)
         void* stack = reinterpret_cast<void* (*)(void*)>(vt[0x270 / 8])(actor);
         // gItemName returns a HashedString*: hash first, text after it
-        if (stack) name = fpm::hashedStringName(gItemName(stack), safeRead);
+        if (stack) {
+            const void* ref = gItemName(stack);
+            name = fpm::hashedStringName(ref, safeRead);
+            if (!name.empty() && name.find(':') == std::string::npos) name = fullName(ref, name);
+        }
     }
     if (name == "air" || name == "minecraft:air") name.clear();
 
@@ -140,13 +161,14 @@ void updateMode(void* client) {
         gCfg.seenItems += (gCfg.seenItems.empty() ? "" : ",") + name;
         gCfg.save(gCfgPath); // only when a new item shows up
     }
-    const bool listed = fpm::listHas(gCfg.autoVanillaHands, name);
+    const int rule = fpm::itemState(gCfg, name); // 0 normal, 1 vanilla hands, 2 disable
+    const bool listed = rule == 1;
     int mode = gCfg.handsMode;
-    if (gCfg.dynamicMode && gPitch.load() > 30.0f) mode = fpm::kHandsOff;
+    if (gCfg.dynamicMode && (std::fabs(gHeadPitch.load()) > 0.5f ? gHeadPitch.load() : gPitch.load()) > 30.0f) mode = fpm::kHandsOff;
     const bool vanilla = listed || mode == fpm::kHandsAll || mode == fpm::kHandsDouble ||
                          (mode == fpm::kHandsItems && !name.empty());
     const bool swimming = actor && !headhide::actorIsUi(actor) && flag(actor, 57);
-    gOff = !gCfg.enabled || fpm::listHas(gCfg.disableItems, name);
+    gOff = !gCfg.enabled || rule == 2;
     const bool hands = vanilla && !(gCfg.skipSwimming && swimming && !listed);
     gVanillaHands = hands;
     gHideArms = hands && (listed || mode != fpm::kHandsDouble);
@@ -163,46 +185,16 @@ void moveCamera(float* v, float right, float up, float forward) {
     for (int r = 0; r < 3; ++r) v[12 + r] -= v[r] * dx + v[4 + r] * up + v[8 + r] * dz;
 }
 
+// The matrix edit never reached the screen on device, so this only reads the pitch.
+// Camera offsets are applied by moving the body the opposite way (see moveBody).
 void hSetupCamera(void* self, void* camera, float dt) {
     crumbOnce(gSeenCamera, "first call: camera setup");
-    oSetupCamera(self, camera, dt); // vanilla rebuilds the matrices every call
-    if (!self || !camera) return;
-    auto* base = static_cast<char*>(self);
-    const unsigned call = gCamCalls.fetch_add(1);
-    const bool report = call % 120 == 0 && gCamDumps.load() > 0;
-    if (report) --gCamDumps;
-    auto& log = pl::log::Logger::getOrCreate("FPM");
-    // gClient comes from renderPlayerModel, which is known to work on device
-    void* field = *reinterpret_cast<void**>(base + 0x10F8);
-    void* client = gClient.load();
-    if (report) log.info("cam call={} clientField={} gClient={} active={}", call, field, client,
-                         client != nullptr && active(client));
-    if (!client) return;
-    float* view = gMatrixTop(camera);
-    if (!view) return;
-    const float sinDown = view[6] < -1.0f ? -1.0f : view[6] > 1.0f ? 1.0f : view[6];
-    gPitch = std::asin(sinDown) * 57.29578f;
-    // camera offsets also apply while sleeping or gliding, where the body is hidden
-    void* actor = localPlayer(client);
-    if (!actor || headhide::actorIsUi(actor) || gPerspective.load() != 0) return;
-    const bool sneaking = flag(actor, 1), riding = gIsRiding(actor);
-    float right, up, forward;
-    {
-        std::lock_guard lock(gLock);
-        right = gCfg.camOffX / 100.0f;
-        if (!gCfg.enabled) return;
-        const int pose = flag(actor, 76) ? gCfg.camSleepY : flag(actor, 57) ? gCfg.camSwimY
-                         : riding ? gCfg.camSitY : sneaking ? gCfg.camSneakY : 0;
-        up = (gCfg.camOffY + pose) / 100.0f;
-        forward = 0.0f;
+    oSetupCamera(self, camera, dt);
+    if (!camera) return;
+    if (const float* view = gMatrixTop(camera)) {
+        const float v = view[6] < -1.0f ? -1.0f : view[6] > 1.0f ? 1.0f : view[6];
+        gPitch = std::asin(v) * 57.29578f;
     }
-    float* cached = reinterpret_cast<float*>(base + 0xEB0);
-    if (report) log.info("cam offset r={} u={} f={} view=({},{},{}) cached=({},{},{})", right, up, forward,
-                         view[12], view[13], view[14], cached[12], cached[13], cached[14]);
-    moveCamera(view, right, up, forward);
-    moveCamera(cached, right, up, forward);
-    if (report) log.info("cam after view=({},{},{})", view[12], view[13], view[14]);
-    gCameraDeps(camera);
 }
 
 bool hDitherMobs(void* options) {
@@ -324,39 +316,89 @@ void setVisible(void* vec, std::initializer_list<const char*> names, bool visibl
     }
 }
 
-// Same technique as Byak's FirstPersonBody: push waist and legs back (+Z = behind).
-// Added on top of the animated value (sneaking moves the legs), and remembered
-// per bone so a cached transform is never offset twice.
-void moveBodyBack(void* vec, float units) {
+// Moves (and resizes) the body relative to the camera through the two roots: waist and legs.
+// Written as original * size + shift, with the original remembered per bone, so a cached
+// transform is never shifted twice.
+void moveBody(void* vec, float dx, float dy, float dz, float size) {
     auto* v = static_cast<headhide::BoneVector*>(vec);
-    if (!v->begin || v->end <= v->begin) return;
-    const std::size_t bytes = v->end - v->begin;
-    if (bytes % headhide::kBoneStride || bytes / headhide::kBoneStride > headhide::kMaxBones) return;
-    struct Seen { float original, written; };
+    if (!validBones(v)) return;
+    struct Seen { float original[9], written[9]; };
     thread_local std::unordered_map<const char*, Seen> seen;
     if (seen.size() > 512) seen.clear();
     for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
-        bool match = false;
-        for (const char* name : {"waist", "leftleg", "rightleg", "leftLeg", "rightLeg"})
-            match = match || headhide::boneNameIs(b, name);
-        if (!match) continue;
-        char* at = b + headhide::kBoneWorld + 2 * sizeof(float);
-        float z;
-        std::memcpy(&z, at, sizeof z);
+        if (!isAny(b, {"waist", "leftleg", "rightleg", "leftLeg", "rightLeg"})) continue;
+        char* at = b + headhide::kBoneWorld;
+        Seen now;
+        std::memcpy(now.original, at, sizeof now.original);
         const auto it = seen.find(b);
-        const float original = it != seen.end() && it->second.written == z ? it->second.original : z;
-        const float result = original + units;
-        std::memcpy(at, &result, sizeof result);
-        seen[b] = {original, result};
+        if (it != seen.end() && std::memcmp(it->second.written, now.original, sizeof now.original) == 0)
+            std::memcpy(now.original, it->second.original, sizeof now.original);
+        std::memcpy(now.written, now.original, sizeof now.written);
+        float* t = now.written; // position, rotation, scale
+        t[0] = t[0] * size + dx;
+        t[1] = t[1] * size + dy;
+        t[2] = t[2] * size + dz;
+        for (int i = 6; i < 9; ++i) t[i] *= size;
+        std::memcpy(at, now.written, sizeof now.written);
+        seen[b] = now;
     }
+}
+
+// Held items with their own geometry are separate skeletons without any body bone.
+bool isItemSkeleton(void* vec) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!validBones(v)) return false;
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride)
+        if (isAny(b, {"waist", "body", "head", "leftleg", "rightleg", "leftLeg", "rightLeg", "bodyarmor",
+                      "bodyArmor", "helmet", "leftlegarmor", "rightlegarmor", "leftbootarmor", "rightbootarmor"}))
+            return false;
+    return true;
+}
+
+void setAllVisible(void* vec, bool visible) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!validBones(v)) return;
+    struct Scale { float v[3]; };
+    thread_local std::unordered_map<const char*, Scale> saved;
+    if (saved.size() > 1024) saved.clear();
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride) {
+        char* at = b + headhide::kBoneWorld + 0x18;
+        Scale now;
+        std::memcpy(now.v, at, sizeof now);
+        const bool zero = now.v[0] == 0.0f && now.v[1] == 0.0f && now.v[2] == 0.0f;
+        if (!visible) {
+            if (!zero) saved[b] = now;
+            const Scale none{};
+            std::memcpy(at, &none, sizeof none);
+        } else if (const auto it = saved.find(b); it != saved.end()) {
+            if (zero) std::memcpy(at, &it->second, sizeof(Scale));
+            saved.erase(it);
+        }
+    }
+}
+
+// Head pitch follows where the player looks (down is positive).
+void readHeadPitch(void* vec) {
+    auto* v = static_cast<headhide::BoneVector*>(vec);
+    if (!validBones(v)) return;
+    for (char* b = v->begin; b != v->end; b += headhide::kBoneStride)
+        if (isAny(b, {"head"})) {
+            float x;
+            std::memcpy(&x, b + headhide::kBoneWorld + 0x0C, sizeof x);
+            if (x >= -90.5f && x <= 90.5f) gHeadPitch = x;
+        }
 }
 void* hBones(void* self, int hierarchy, int missingOk) {
     crumbOnce(gSeenBones, "first call: bone orientations");
     void* vec = oBones(self, hierarchy, missingOk);
     void* client = gClient.load();
-    if (vec && self && active(client) && headhide::animHoldsActor(self, localPlayer(client)))
+    const bool mine = vec && self && active(client) && headhide::animHoldsActor(self, localPlayer(client));
+    const bool item = mine && isItemSkeleton(vec);
+    if (item) setAllVisible(vec, !gHideArms.load());
+    if (mine && !item)
     {
         dumpBones(vec); // before anything is hidden
+        readHeadPitch(vec); // before the head is hidden
         headhide::hideHeadBones(vec);
         bool jacket, sleeves, pants, naturalArms, holding;
         {
@@ -368,16 +410,22 @@ void* hBones(void* self, int hierarchy, int missingOk) {
         {
             void* actor = localPlayer(client);
             const bool sneaking = flag(actor, 1), riding = gIsRiding(actor);
-            float blocks;
+            float blocks, right, up, size;
             {
                 std::lock_guard lock(gLock);
                 blocks = riding ? fpm::kVehicle + gCfg.sitXOffset / 100.0f
                        : sneaking ? fpm::kSneak + gCfg.sneakXOffset / 100.0f
                                   : fpm::kStand + gCfg.xOffset / 100.0f;
+                const int pose = flag(actor, 57) ? gCfg.camSwimY : riding ? gCfg.camSitY
+                                 : sneaking ? gCfg.camSneakY : 0;
+                right = gCfg.camOffX / 100.0f;
+                up = (gCfg.camOffY + pose) / 100.0f;
+                size = gCfg.modelSize / 100.0f;
             }
             if (flag(actor, 57)) blocks = 0.0f; // horizontal model: z is no longer "behind"
+            // camera right/up = body left/down; the player's right side is -X in model space
             crumbOnce(gSeenBodyPush, "first use: body push");
-            moveBodyBack(vec, fpm::toModelUnits(blocks));
+            moveBody(vec, fpm::toModelUnits(right), -fpm::toModelUnits(up), fpm::toModelUnits(blocks), size);
         }
         const bool hideArms = gHideArms.load();
         if (hideArms) crumbOnce(gSeenArmHide, "first use: arm hide");
@@ -449,6 +497,7 @@ constexpr Row kRows[] = {
     {"sitXOffset", "Body offset: sitting (cm)", "offset", -40, 40},
     {"camOffX", "Camera right (cm, 0 = default)", "offset", -100, 100},
     {"camOffY", "Camera up (cm, 0 = default)", "offset", -100, 100},
+    {"modelSize", "Body size (%)", "offset", 50, 120},
     {"camSneakY", "Camera up while sneaking", "offset", -150, 150},
     {"camSwimY", "Camera up while swimming", "offset", -150, 150},
     {"camSitY", "Camera up while sitting", "offset", -150, 150},

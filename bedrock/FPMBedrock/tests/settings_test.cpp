@@ -20,4 +20,8 @@ int main() {
     std::uint64_t n = std::strlen(longName);
     hs.str[0] = 1; std::memcpy(hs.str + 8, &n, 8); std::memcpy(hs.str + 16, &longName, 8);
     assert(hashedStringName(&hs, read) == longName);
+    Settings r;
+    r.set("disableItems", "ns:*"); r.set("normalItems", "ns:ok"); r.set("autoVanillaHands", "ns:hand");
+    assert(itemState(r, "ns:gun") == 2 && itemState(r, "ns:ok") == 0);
+    assert(itemState(r, "ns:hand") == 1 && itemState(r, "other:gun") == 0);
 }

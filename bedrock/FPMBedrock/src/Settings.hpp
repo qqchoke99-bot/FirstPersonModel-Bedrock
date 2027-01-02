@@ -19,6 +19,8 @@ struct Settings {
     int xOffset = 9, sneakXOffset = -5, sitXOffset = 0; // 34 / 22 cm, as FirstPersonBody // cm, -40..40, as in Java FPM
     int camOffX = 0, camOffY = 0;                      // cm, 0 = vanilla camera
     int handsMode = kHandsOff;
+    std::string normalItems; // per-item "normal" that overrides an addon rule
+    int modelSize = 100;
     std::string seenItems; // items held so far, offered in the item menu
     std::string autoVanillaHands, disableItems = "exposure:camera";
 
@@ -32,7 +34,7 @@ struct Settings {
         f("sitXOffset", sitXOffset, -40, 40); f("camOffX", camOffX, -100, 100);
         f("camOffY", camOffY, -100, 100); f("handsMode", handsMode, 0, 3);
         f("autoVanillaHands", autoVanillaHands); f("disableItems", disableItems);
-        f("seenItems", seenItems);
+        f("seenItems", seenItems); f("normalItems", normalItems); f("modelSize", modelSize, 50, 120);
     }
     bool set(std::string_view key, std::string_view value) {
         const std::string v(value);
@@ -94,6 +96,17 @@ inline bool listHas(std::string_view list, std::string_view item) {
         list.remove_prefix(cut + 1);
     }
     return false;
+}
+
+// Item rule first, then the addon rule "namespace:*". 0 normal, 1 vanilla hands, 2 disable.
+template <class S>
+int itemState(const S& c, std::string_view name) {
+    if (listHas(c.normalItems, name)) return 0;
+    if (listHas(c.disableItems, name)) return 2;
+    if (listHas(c.autoVanillaHands, name)) return 1;
+    const auto colon = name.find(':');
+    const std::string all = std::string(colon == std::string_view::npos ? "minecraft" : name.substr(0, colon)) + ":*";
+    return listHas(c.disableItems, all) ? 2 : listHas(c.autoVanillaHands, all) ? 1 : 0;
 }
 
 // Game HashedString = { u64 hash; libc++ (NDK) std::string name; }.
